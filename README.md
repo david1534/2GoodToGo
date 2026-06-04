@@ -38,13 +38,25 @@ Auto-purchase Too Good To Go surprise bags the second they drop.
 
 ## Running the Bot
 
-**Test mode (polls but does NOT purchase):**
+**Pre-warm auth + test mode (recommended before a drop):**
+```
+python bot.py --warm --test
+```
+The `--warm` flag verifies your auth tokens work before entering the polling loop. Use `--test` to confirm everything is working without actually purchasing. Run this well before your expected drop time.
+
+**Pre-warm auth + live mode:**
+```
+python bot.py --warm
+```
+Verifies auth, then polls and auto-purchases when bags appear.
+
+**Standard test mode (polls but does NOT purchase):**
 ```
 python bot.py --test
 ```
-Use this first to make sure everything works. If bags are available it'll say "found! [TEST MODE — not purchasing]" instead of buying.
+If bags are available it'll say "found! [TEST MODE — not purchasing]" instead of buying.
 
-**Live mode (polls and auto-purchases):**
+**Standard live mode (polls and auto-purchases):**
 ```
 python bot.py
 ```

@@ -5,7 +5,8 @@ import random
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
-from auth import get_client, save_client_tokens
+from auth import get_client, save_client_tokens, verify_auth, inject_datadome_cookie, is_403_error
+from tgtg.exceptions import TgtgLoginError, TgtgAPIError
 from notifier import notify
 
 BASE_DIR = Path(__file__).parent
@@ -97,6 +98,12 @@ def try_buy(client, job, dry_run=False):
             print(f"  [{ts}] {store} — no bags yet", end="\r")
             return False
 
+    except (TgtgLoginError, TgtgAPIError) as e:
+        if is_403_error(e):
+            print(f"\n  [{ts}] {store} — 403 blocked, refreshing DataDome cookie...")
+            inject_datadome_cookie(client)
+            return False
+        raise
     except Exception as e:
         err = str(e).lower()
         if "429" in err or "rate" in err or "too many" in err:
@@ -109,6 +116,7 @@ def try_buy(client, job, dry_run=False):
 
 def main():
     dry_run = "--test" in sys.argv
+    warm = "--warm" in sys.argv
 
     print("=" * 50)
     print("  2GoodToGo Bot" + (" [TEST MODE]" if dry_run else ""))
@@ -116,7 +124,12 @@ def main():
     if dry_run:
         print("\n  Test mode: will poll but NOT purchase.\n")
 
-    client = get_client()
+    if warm:
+        print("\nPre-warming auth...")
+        client = verify_auth()
+        print("Auth is good. Entering polling loop.\n")
+    else:
+        client = get_client()
     print("Bot is running. Press Ctrl+C to stop.\n")
 
     purchased_today = set()
@@ -146,57 +159,65 @@ def main():
                 time.sleep(30)
                 continue
 
-            # Check all active windows
-            bought_any = False
-            for job in jobs:
-                if not in_window(job["time"]):
-                    # Reset count when outside window
-                    call_counts.pop(job["id"], None)
+            try:
+                # Check all active windows
+                bought_any = False
+                for job in jobs:
+                    if not in_window(job["time"]):
+                        # Reset count when outside window
+                        call_counts.pop(job["id"], None)
+                        continue
+
+                    # Enforce hard cap
+                    count = call_counts.get(job["id"], 0)
+                    if count >= MAX_CALLS:
+                        ts = datetime.now().strftime("%H:%M:%S")
+                        print(f"  [{ts}] {job['store_name']} — hit {MAX_CALLS} call limit, waiting for next window")
+                        continue
+
+                    if try_buy(client, job, dry_run=dry_run):
+                        purchased_today.add(job["id"])
+                        bought_any = True
+                    else:
+                        call_counts[job["id"]] = count + 1
+
+                if bought_any:
                     continue
 
-                # Enforce hard cap
-                count = call_counts.get(job["id"], 0)
-                if count >= MAX_CALLS:
-                    ts = datetime.now().strftime("%H:%M:%S")
-                    print(f"  [{ts}] {job['store_name']} — hit {MAX_CALLS} call limit, waiting for next window")
+                # If any job is in window and under limit, poll with bell curve timing
+                active_jobs = [
+                    j for j in jobs
+                    if in_window(j["time"]) and call_counts.get(j["id"], 0) < MAX_CALLS
+                ]
+                if active_jobs:
+                    # Use the fastest interval among active jobs
+                    interval = min(poll_interval(j["time"]) for j in active_jobs)
+                    time.sleep(interval)
+                else:
+                    # Sleep until next window
+                    wait = min(seconds_until(j["time"]) for j in jobs)
+                    if wait > 120:
+                        mins = int(wait / 60)
+                        ts = datetime.now().strftime("%H:%M:%S")
+                        print(f"  [{ts}] Next job in ~{mins} min. Sleeping...")
+                        time.sleep(min(wait - 30, 300))
+                    else:
+                        time.sleep(1)
+
+                # Save tokens every 30 minutes
+                if time.time() - last_token_save > 1800:
+                    try:
+                        save_client_tokens(client)
+                    except Exception:
+                        pass
+                    last_token_save = time.time()
+
+            except (TgtgLoginError, TgtgAPIError) as e:
+                if is_403_error(e):
+                    print(f"\n  403 blocked during polling, refreshing DataDome cookie...")
+                    inject_datadome_cookie(client)
                     continue
-
-                if try_buy(client, job, dry_run=dry_run):
-                    purchased_today.add(job["id"])
-                    bought_any = True
-                else:
-                    call_counts[job["id"]] = count + 1
-
-            if bought_any:
-                continue
-
-            # If any job is in window and under limit, poll with bell curve timing
-            active_jobs = [
-                j for j in jobs
-                if in_window(j["time"]) and call_counts.get(j["id"], 0) < MAX_CALLS
-            ]
-            if active_jobs:
-                # Use the fastest interval among active jobs
-                interval = min(poll_interval(j["time"]) for j in active_jobs)
-                time.sleep(interval)
-            else:
-                # Sleep until next window
-                wait = min(seconds_until(j["time"]) for j in jobs)
-                if wait > 120:
-                    mins = int(wait / 60)
-                    ts = datetime.now().strftime("%H:%M:%S")
-                    print(f"  [{ts}] Next job in ~{mins} min. Sleeping...")
-                    time.sleep(min(wait - 30, 300))
-                else:
-                    time.sleep(1)
-
-            # Save tokens every 30 minutes
-            if time.time() - last_token_save > 1800:
-                try:
-                    save_client_tokens(client)
-                except Exception:
-                    pass
-                last_token_save = time.time()
+                raise
 
     except KeyboardInterrupt:
         print("\n\nBot stopped.")
